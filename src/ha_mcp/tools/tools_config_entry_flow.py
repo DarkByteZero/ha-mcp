@@ -29,7 +29,9 @@ from .helpers import (
 
 logger = logging.getLogger(__name__)
 
-# 15 helpers + extended integrations that use Config Entry Flow API (Issue #324).
+# 15 helpers that use Config Entry Flow API (Issue #324). Other integrations
+# with supports_options=true are reachable via the permissive UPDATE path in
+# ha_config_set_helper without needing to be listed here.
 SUPPORTED_HELPERS = Literal[
     "template",
     "group",
@@ -46,11 +48,12 @@ SUPPORTED_HELPERS = Literal[
     "generic_thermostat",
     "switch_as_x",
     "generic_hygrostat",
-    "adaptive_lighting",
 ]
 
-# Value-set form of SUPPORTED_HELPERS for runtime routing checks.
-# Exported for import by tools_config_helpers.ha_config_set_helper.
+# Value-set form of SUPPORTED_HELPERS for runtime routing checks. Used to
+# decide whether a CREATE action should go through start_config_flow. UPDATE
+# falls back to a permissive path for any non-simple type, so this set does
+# NOT need to grow to cover arbitrary integrations.
 FLOW_HELPER_TYPES: frozenset[str] = frozenset({
     "template",
     "group",
@@ -67,7 +70,6 @@ FLOW_HELPER_TYPES: frozenset[str] = frozenset({
     "generic_thermostat",
     "switch_as_x",
     "generic_hygrostat",
-    "adaptive_lighting",
 })
 
 # Keys used to specify a menu selection — stripped before submitting form data.
@@ -266,6 +268,23 @@ async def update_flow_helper(
                 f"Use ha_get_integration(domain='{helper_type}') to find valid entry IDs",
             ],
             context={"entry_id": entry_id, "expected": helper_type, "actual": actual_domain},
+        ))
+
+    # Pre-check that the integration actually exposes an options flow before we
+    # POST to /options/flow. HA returns a generic 400 otherwise; this gives a
+    # cleaner, actionable error. Only check when the field is present —
+    # absence means the upstream API didn't return it (older HA, partial fetch),
+    # in which case we let start_options_flow surface the failure.
+    supports_options = config_entry.get("supports_options")
+    if supports_options is False:
+        raise_tool_error(create_error_response(
+            ErrorCode.VALIDATION_INVALID_PARAMETER,
+            f"Integration '{actual_domain}' (entry '{entry_id}') does not expose an options flow",
+            suggestions=[
+                "Only integrations with supports_options=true can be reconfigured via this tool",
+                "Check ha_get_integration(entry_id=...) for the supports_options field",
+            ],
+            context={"entry_id": entry_id, "domain": actual_domain, "supports_options": False},
         ))
 
     flow_result = await client.start_options_flow(entry_id)

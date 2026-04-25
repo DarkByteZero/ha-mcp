@@ -405,33 +405,57 @@ class TestInputButtonUpdatePersistence:
 
 
 class TestEntityRegistryFallback:
-    """Verify the entity-registry-only fallback still works for unknown types."""
+    """Verify routing for unknown helper types under permissive UPDATE.
 
-    async def test_unknown_type_uses_entity_registry(self, register_tools, mock_client):
-        """Unknown helper types should fall back to entity registry update."""
-        mock_client.send_websocket_message = AsyncMock(
+    Previous behavior: unknown helper_type with helper_id silently fell back to
+    an entity-registry-only update. That fallback was a footgun — typos in
+    helper_type were swallowed and produced confusing partial updates.
+
+    Current behavior: unknown helper_type with helper_id is interpreted as
+    \"update an integration's options\" and routes to the options-flow path.
+    Real unknowns surface a clear domain-mismatch or supports_options error
+    from update_flow_helper instead of silently writing to entity registry.
+    """
+
+    async def test_unknown_type_routes_to_options_flow_not_entity_registry(
+        self, register_tools, mock_client
+    ):
+        """Unknown helper_type + helper_id routes via options flow under permissive UPDATE."""
+        # Simulate an entry the integration would actually have.
+        mock_client.get_config_entry = AsyncMock(
             return_value={
-                "success": True,
-                "result": {"entity_entry": {"entity_id": "unknown_type.test"}},
+                "domain": "unknown_type",
+                "entry_id": "test",
+                "supports_options": True,
             }
         )
+        mock_client.start_options_flow = AsyncMock(
+            return_value={
+                "type": "create_entry",
+                "flow_id": "flow-x",
+                "result": {"entry_id": "test", "title": "Test"},
+            }
+        )
+        mock_client.send_websocket_message = AsyncMock(
+            return_value={"success": True, "result": []}
+        )
 
-        with patch(
-            "ha_mcp.tools.tools_config_helpers.wait_for_entity_registered",
-            new_callable=AsyncMock,
-            return_value=True,
-        ):
-            result = await register_tools["ha_config_set_helper"](
-                helper_type="unknown_type",
-                helper_id="test",
-                name="Test",
-            )
+        result = await register_tools["ha_config_set_helper"](
+            helper_type="unknown_type",
+            helper_id="test",
+            wait=False,
+        )
 
         assert result["success"] is True
+        assert result["method"] == "config_flow"
+        # The legacy entity-registry-only fallback must not be hit anymore.
         ws_calls = mock_client.send_websocket_message.call_args_list
-        # Should use entity registry, not {type}/update
-        update_call = ws_calls[0][0][0]
-        assert update_call["type"] == "config/entity_registry/update"
+        registry_updates = [
+            c for c in ws_calls if c[0][0].get("type") == "config/entity_registry/update"
+        ]
+        # Registry updates may still happen for area/labels; what we assert is
+        # that the *primary* mechanism is the options flow, not registry.
+        mock_client.start_options_flow.assert_awaited_once_with("test")
 
 
 class TestFlowHelperRouting:
@@ -1064,3 +1088,153 @@ class TestOptionalNameOnUpdate:
             await register_tools["ha_config_set_helper"](
                 helper_type="input_boolean",
             )
+
+
+class TestPermissiveOptionsFlow:
+    """Verify the permissive UPDATE path: any integration domain with
+    supports_options=true is accepted via options flow when helper_id is given.
+
+    Covers the routing change introduced alongside FLOW_HELPER_TYPES extension —
+    the underlying _handle_flow_steps machinery is generic, so unknown domains
+    (e.g. 'adaptive_lighting', 'hue', 'mqtt') are valid update targets as long
+    as the entry exists and exposes an options flow.
+    """
+
+    async def test_permissive_update_unknown_domain_routes_to_options_flow(
+        self, register_tools, mock_client
+    ):
+        """Updating a domain that's not in FLOW_HELPER_TYPES routes via options flow when helper_id is set."""
+        mock_client.get_config_entry = AsyncMock(
+            return_value={
+                "domain": "adaptive_lighting",
+                "entry_id": "entry-al",
+                "supports_options": True,
+            }
+        )
+        mock_client.start_options_flow = AsyncMock(
+            return_value={
+                "type": "create_entry",
+                "flow_id": "flow-al",
+                "result": {"entry_id": "entry-al", "title": "Living Room"},
+            }
+        )
+        mock_client.send_websocket_message = AsyncMock(
+            return_value={"success": True, "result": []}
+        )
+
+        result = await register_tools["ha_config_set_helper"](
+            helper_type="adaptive_lighting",
+            helper_id="entry-al",
+            config={"transition": 0, "separate_turn_on_commands": True},
+            wait=False,
+        )
+
+        assert result["success"] is True
+        assert result["action"] == "update"
+        assert result["updated"] is True
+        assert result["method"] == "config_flow"
+        mock_client.start_options_flow.assert_awaited_once_with("entry-al")
+
+    async def test_permissive_update_rejects_supports_options_false(
+        self, register_tools, mock_client
+    ):
+        """Entries that don't expose an options flow are rejected with a clear error."""
+        from fastmcp.exceptions import ToolError
+
+        mock_client.get_config_entry = AsyncMock(
+            return_value={
+                "domain": "some_integration",
+                "entry_id": "entry-x",
+                "supports_options": False,
+            }
+        )
+        # If start_options_flow gets called we've leaked past the check — fail loud.
+        mock_client.start_options_flow = AsyncMock(
+            side_effect=AssertionError("start_options_flow must not be called")
+        )
+
+        with pytest.raises(ToolError, match="does not expose an options flow"):
+            await register_tools["ha_config_set_helper"](
+                helper_type="some_integration",
+                helper_id="entry-x",
+                config={"some_field": "value"},
+                wait=False,
+            )
+
+        mock_client.start_options_flow.assert_not_awaited()
+
+    async def test_permissive_update_domain_mismatch_still_caught(
+        self, register_tools, mock_client
+    ):
+        """Wrong helper_type for a valid entry_id surfaces the domain-mismatch error."""
+        from fastmcp.exceptions import ToolError
+
+        mock_client.get_config_entry = AsyncMock(
+            return_value={
+                "domain": "adaptive_lighting",
+                "entry_id": "entry-al",
+                "supports_options": True,
+            }
+        )
+        mock_client.start_options_flow = AsyncMock(
+            side_effect=AssertionError("start_options_flow must not be called")
+        )
+
+        with pytest.raises(ToolError, match="belongs to domain 'adaptive_lighting', not 'hue'"):
+            await register_tools["ha_config_set_helper"](
+                helper_type="hue",
+                helper_id="entry-al",
+                config={},
+                wait=False,
+            )
+
+    async def test_unknown_helper_type_create_rejected(
+        self, register_tools, mock_client
+    ):
+        """CREATE for an unknown helper_type (no helper_id) is rejected with a clear error
+        pointing at the UPDATE path."""
+        from fastmcp.exceptions import ToolError
+
+        # No mocks needed — we should fail before any client call.
+        mock_client.start_config_flow = AsyncMock(
+            side_effect=AssertionError("start_config_flow must not be called")
+        )
+
+        with pytest.raises(ToolError, match="Unknown helper_type 'adaptive_lighting' for create"):
+            await register_tools["ha_config_set_helper"](
+                helper_type="adaptive_lighting",
+                name="Test",
+                config={},
+                wait=False,
+            )
+
+    async def test_known_flow_helper_create_still_works(
+        self, register_tools, mock_client
+    ):
+        """Regression: CREATE for a known FLOW_HELPER_TYPES entry still routes
+        through the config flow (not the new permissive path)."""
+        mock_client.start_config_flow = AsyncMock(
+            return_value={
+                "type": "create_entry",
+                "flow_id": "flow-mm",
+                "result": {
+                    "entry_id": "entry-mm",
+                    "title": "avg",
+                    "domain": "min_max",
+                },
+            }
+        )
+        mock_client.send_websocket_message = AsyncMock(
+            return_value={"success": True, "result": []}
+        )
+
+        result = await register_tools["ha_config_set_helper"](
+            helper_type="min_max",
+            name="avg",
+            config={"entity_ids": ["sensor.a", "sensor.b"], "type": "mean"},
+            wait=False,
+        )
+
+        assert result["success"] is True
+        assert result["action"] == "create"
+        mock_client.start_config_flow.assert_awaited_once_with("min_max")
