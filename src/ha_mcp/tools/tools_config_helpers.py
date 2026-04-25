@@ -499,36 +499,22 @@ def register_config_helper_tools(mcp: Any, client: Any, **kwargs: Any) -> None:
     @log_tool_usage
     async def ha_config_set_helper(
         helper_type: Annotated[
-            Literal[
-                "counter",
-                "derivative",
-                "filter",
-                "generic_hygrostat",
-                "generic_thermostat",
-                "group",
-                "input_boolean",
-                "input_button",
-                "input_datetime",
-                "input_number",
-                "input_select",
-                "input_text",
-                "integration",
-                "min_max",
-                "person",
-                "random",
-                "schedule",
-                "statistics",
-                "switch_as_x",
-                "tag",
-                "template",
-                "threshold",
-                "timer",
-                "tod",
-                "trend",
-                "utility_meter",
-                "zone",
-            ],
-            Field(description="Type of helper entity to create or update"),
+            str,
+            Field(
+                description=(
+                    "Type of helper or integration domain. "
+                    "Known SIMPLE helpers (WebSocket API): input_boolean, input_button, "
+                    "input_select, input_number, input_text, input_datetime, counter, timer, "
+                    "schedule, zone, person, tag. "
+                    "Known FLOW helpers (Config Entry Flow API): template, group, "
+                    "utility_meter, derivative, min_max, threshold, integration, statistics, "
+                    "trend, random, filter, tod, generic_thermostat, switch_as_x, "
+                    "generic_hygrostat. "
+                    "For UPDATE (helper_id provided): any integration domain with "
+                    "supports_options=true is accepted (e.g. 'adaptive_lighting'). "
+                    "Use ha_get_integration() to discover entries that support options."
+                )
+            ),
         ],
         name: Annotated[
             str | None,
@@ -823,7 +809,16 @@ def register_config_helper_tools(mcp: Any, client: Any, **kwargs: Any) -> None:
 
             # Route flow-based helpers to Config Entry Flow API.
             # Simple helpers continue through the WebSocket {type}/create+update path below.
-            if helper_type in FLOW_HELPER_TYPES:
+            # Permissive UPDATE: any non-simple type with a helper_id (entry_id) is
+            # routed to the options flow path. update_flow_helper validates that
+            # actual_domain == helper_type, so wrong domains fail fast with a clear error.
+            # CREATE remains restricted to known FLOW_HELPER_TYPES because we don't have
+            # generic create-flow walkers for arbitrary integrations.
+            is_simple = helper_type in SIMPLE_HELPER_TYPES
+            is_known_flow = helper_type in FLOW_HELPER_TYPES
+            permissive_update = action == "update" and not is_simple
+
+            if is_known_flow or permissive_update:
                 return await _handle_flow_helper(
                     client=client,
                     helper_type=helper_type,
@@ -834,6 +829,25 @@ def register_config_helper_tools(mcp: Any, client: Any, **kwargs: Any) -> None:
                     labels=labels,
                     category=category,
                     wait=wait,
+                )
+
+            # CREATE for an unknown helper_type (neither simple nor known flow) is
+            # rejected here. We don't have a generic create-flow walker for arbitrary
+            # integrations — most non-helper integrations require device discovery
+            # or auth setup that doesn't map to a single config payload.
+            if not is_simple:
+                raise_tool_error(
+                    create_error_response(
+                        ErrorCode.VALIDATION_INVALID_PARAMETER,
+                        f"Unknown helper_type '{helper_type}' for create action. "
+                        f"Pass helper_id to update an existing integration's options instead.",
+                        suggestions=[
+                            "For UPDATE: pass helper_id (entry_id) to reconfigure any integration with supports_options=true",
+                            f"Known SIMPLE types: {sorted(SIMPLE_HELPER_TYPES)}",
+                            f"Known FLOW types: {sorted(FLOW_HELPER_TYPES)}",
+                        ],
+                        context={"helper_type": helper_type, "action": action},
+                    )
                 )
 
             # Simple helper types use explicit parameters (name, options, min_value, ...).

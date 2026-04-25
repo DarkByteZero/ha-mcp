@@ -29,7 +29,7 @@ from .helpers import (
 
 logger = logging.getLogger(__name__)
 
-# 15 helpers that use Config Entry Flow API (Issue #324).
+# 15 helpers + extended integrations that use Config Entry Flow API (Issue #324).
 SUPPORTED_HELPERS = Literal[
     "template",
     "group",
@@ -46,6 +46,7 @@ SUPPORTED_HELPERS = Literal[
     "generic_thermostat",
     "switch_as_x",
     "generic_hygrostat",
+    "adaptive_lighting",
 ]
 
 # Value-set form of SUPPORTED_HELPERS for runtime routing checks.
@@ -66,6 +67,7 @@ FLOW_HELPER_TYPES: frozenset[str] = frozenset({
     "generic_thermostat",
     "switch_as_x",
     "generic_hygrostat",
+    "adaptive_lighting",
 })
 
 # Keys used to specify a menu selection — stripped before submitting form data.
